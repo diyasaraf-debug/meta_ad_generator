@@ -1,0 +1,38 @@
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+service-account*.json
+
+# Virtual envs
+venv/
+tribe-venv/
+wan-venv/
+
+# Vendored / cloned repos
+vendor/
+
+# Generated data + caches
+data/
+*.npz
+*.h5
+.cache/
+cache/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+.vscode/
+
+# Claude local-only settings (project allowlist is OK to commit, local override isn't)
+.claude/settings.local.json
