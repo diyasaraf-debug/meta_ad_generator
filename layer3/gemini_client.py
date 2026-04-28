@@ -91,20 +91,24 @@ def generate(payload):
         generation_config=generation_config or None,
     )
 
-    if image_urls:
-        parts = []
-        for url in image_urls:
-            try:
-                parts.append(_fetch_image(url))
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "error": f"Failed to fetch image {url}: {exc}",
-                }
-        parts.append(prompt)
-        response = model.generate_content(parts)
-    else:
-        response = model.generate_content(prompt)
+    request_options = {"timeout": int(payload.get("timeout_sec", 90))}
+    try:
+        if image_urls:
+            parts = []
+            for url in image_urls:
+                try:
+                    parts.append(_fetch_image(url))
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to fetch image {url}: {exc}",
+                    }
+            parts.append(prompt)
+            response = model.generate_content(parts, request_options=request_options)
+        else:
+            response = model.generate_content(prompt, request_options=request_options)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300], "model": model_name, "text": ""}
 
     text = getattr(response, "text", None)
     if not text and getattr(response, "candidates", None):
