@@ -1,19 +1,19 @@
 """
-Layer 3.5: TRIBE v2 Neural Scoring
+Layer 3.5: TRIBE v2 → 7-dimensional neuromarketing profile (India-aware).
 
-Wraps Meta's TRIBE v2 fMRI prediction model to score ad video clips.
-TRIBE outputs (T, 20484) z-scored BOLD predictions on fsaverage5 cortical mesh
-at TR=1.0s. We collapse to a scalar via ROI mask + temporal mean.
+Pipeline:
+  1. Load TRIBE v2 weights from facebook/tribev2 on HuggingFace
+  2. Build events from a 15s mp4 ad clip
+  3. Run predict() → (T, 20484) z-scored BOLD predictions
+  4. Apply ROI masks (built once via roi_masks.py)
+  5. Produce 7-dim profile via neuromarketing_profile.build_profile()
 
-IMPORTANT — what this module does NOT do:
-1. Predict CTR or business outcomes. TRIBE predicts neural activity. Mapping
-   neural activity → ad performance requires a calibration corpus + downstream
-   linear probe trained on labeled ads. Until then, scores are DIRECTIONAL ONLY.
-2. Score static images directly. TRIBE expects temporal stimuli; static images
-   produce flat low-variance predictions. Use storyboard_to_video.py to wrap
-   storyboards into 15s clips first.
+The output is a diagnostic of the predicted user journey (attention →
+emotion → memory → fluency → intent), NOT a single calibrated CTR estimate.
+Calibration to business outcomes requires a labeled reference corpus
+(see DIAGNOSTIC_PLAYBOOK in neuromarketing_profile.py).
 
-Run from the TRIBE venv:
+Run with TRIBE venv:
     /Users/diyasaraf/tribev2/venv/bin/python3 layer3_5/tribe_scorer.py <video.mp4>
 """
 
@@ -22,16 +22,25 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
-EXPECTED_VERTICES = 20484  # fsaverage5 mesh, per Meta docs
-EXPECTED_TR = 1.0          # seconds per segment
+sys.path.insert(0, str(Path(__file__).parent))
+from neuromarketing_profile import (  # noqa: E402
+    IndiaContext,
+    REQUIRED_ROIS,
+    build_profile,
+)
+
+EXPECTED_VERTICES = 20484
+EXPECTED_TR = 1.0
+DEFAULT_ROI_PATH = Path(__file__).parent.parent / "data" / "roi_mask_fsaverage5.npz"
 
 
 def load_model(cache_folder: str = "./cache", device: str = "auto"):
-    """Load TRIBE v2 from HuggingFace. Falls back to CPU on Mac (MPS not officially supported)."""
     import torch
     from tribev2 import TribeModel
 
@@ -39,110 +48,101 @@ def load_model(cache_folder: str = "./cache", device: str = "auto"):
         if torch.cuda.is_available():
             device = "cuda"
         elif torch.backends.mps.is_available():
-            # MPS works for many ops but TRIBE has surface-mesh ops that may not be MPS-optimized.
-            # Documented: official setup expects A100 GPU (40GB). MPS will be slow.
-            print("[warn] No CUDA. Falling back to MPS — expect slow inference. Use cloud GPU for production.")
+            print("[warn] No CUDA — MPS fallback. Slow. Use cloud GPU for production.")
             device = "mps"
         else:
-            print("[warn] No GPU. Falling back to CPU — expect very slow inference.")
+            print("[warn] No GPU — CPU fallback. Very slow.")
             device = "cpu"
-
     Path(cache_folder).mkdir(parents=True, exist_ok=True)
     print(f"Loading TribeModel from facebook/tribev2 → device={device}")
-    model = TribeModel.from_pretrained(
+    return TribeModel.from_pretrained(
         "facebook/tribev2",
         cache_folder=cache_folder,
         device=device,
     )
-    return model
 
 
-def score_video(
-    model,
+def load_roi(path: Path = DEFAULT_ROI_PATH) -> dict:
+    if not path.exists():
+        sys.exit(
+            f"ROI mask not found at {path}.\n"
+            f"Build it once: /Users/diyasaraf/tribev2/venv/bin/python3 layer3_5/roi_masks.py"
+        )
+    f = np.load(path)
+    roi = {k: f[k] for k in f.files}
+    missing = REQUIRED_ROIS - set(roi.keys())
+    if missing:
+        sys.exit(f"ROI file is missing required regions: {sorted(missing)}")
+    return roi
+
+
+def score(
     video_path: str,
-    roi_vertices: np.ndarray | None = None,
+    cache_folder: str = "./cache",
+    device: str = "auto",
+    ctx: Optional[IndiaContext] = None,
+    save_raw: bool = True,
 ) -> dict:
-    """Run TRIBE inference on a video clip.
-
-    Returns:
-        {
-          "video_path": str,
-          "preds_shape": [T, n_vertices],
-          "tr_seconds": float (assumed 1.0),
-          "scalar_score": float | None  (None if no ROI mask),
-          "roi_size": int | None,
-          "raw_preds_path": str  (npy file with full (T, n_vertices) tensor),
-          "warnings": [str],
-        }
-    """
-    warnings: list[str] = []
-    video_path = str(Path(video_path).expanduser().resolve())
+    model = load_model(cache_folder=cache_folder, device=device)
+    roi = load_roi()
 
     print(f"  Building events from {video_path} ...")
-    events = model.get_events_dataframe(video_path=video_path)
+    events = model.get_events_dataframe(video_path=str(Path(video_path).resolve()))
 
     print("  Running predict() ...")
-    preds, segments = model.predict(events=events, verbose=True)
+    preds, _segments = model.predict(events=events, verbose=True)
     T, n_vertices = preds.shape
+    print(f"  preds shape: {preds.shape}  (TR={EXPECTED_TR}s)")
 
     if n_vertices != EXPECTED_VERTICES:
-        warnings.append(
-            f"Vertex count {n_vertices} != expected {EXPECTED_VERTICES} — "
-            "likely a different fsaverage resolution or ROI-pre-masked output."
-        )
+        print(f"[warn] Vertex count {n_vertices} != expected {EXPECTED_VERTICES}")
 
-    # Save raw tensor — caller decides what to do with it
-    raw_dir = Path(__file__).parent.parent / "data" / "tribe_predictions"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    raw_path = raw_dir / f"{Path(video_path).stem}.npy"
-    np.save(raw_path, preds)
+    if save_raw:
+        raw_dir = Path(__file__).parent.parent / "data" / "tribe_predictions"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_path = raw_dir / f"{Path(video_path).stem}.npy"
+        np.save(raw_path, preds)
+        print(f"  Raw preds saved → {raw_path}")
 
-    # Collapse to scalar if ROI provided
-    scalar_score = None
-    if roi_vertices is not None:
-        roi_vertices = np.asarray(roi_vertices, dtype=int)
-        if roi_vertices.max() >= n_vertices:
-            warnings.append(
-                f"ROI max index {roi_vertices.max()} >= vertex count {n_vertices} — clipping."
-            )
-            roi_vertices = roi_vertices[roi_vertices < n_vertices]
-        roi_activity = preds[:, roi_vertices]                # (T, n_roi)
-        scalar_score = float(roi_activity.mean())            # mean over time + ROI
-        warnings.append(
-            "Scalar is raw z-scored mean. NOT calibrated — directional only "
-            "until a reference corpus + isotonic regression is fit."
-        )
-    else:
-        warnings.append(
-            "No ROI mask provided — only raw (T, n_vertices) predictions saved. "
-            "Provide --roi <indices.npy> or pass roi_vertices=... to get a scalar."
-        )
-
-    return {
-        "video_path": video_path,
-        "preds_shape": [int(T), int(n_vertices)],
-        "tr_seconds": EXPECTED_TR,
-        "scalar_score": scalar_score,
-        "roi_size": int(len(roi_vertices)) if roi_vertices is not None else None,
-        "raw_preds_path": str(raw_path),
-        "warnings": warnings,
-    }
+    profile = build_profile(preds, roi, ctx=ctx)
+    profile["video_path"] = str(Path(video_path).resolve())
+    profile["preds_shape"] = list(preds.shape)
+    profile["tr_seconds"] = EXPECTED_TR
+    return profile
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("video", help="path to a 15s mp4 ad clip")
-    ap.add_argument("--roi", help="path to .npy file with ROI vertex indices", default=None)
-    ap.add_argument("--cache", default="./cache", help="HF cache folder for model weights")
-    ap.add_argument("--device", default="auto", help="auto, cuda, mps, cpu")
+    ap.add_argument("--cache", default="./cache")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--out", default=None, help="path to write profile JSON")
+    # India context flags
+    ap.add_argument("--platform", default="reels")
+    ap.add_argument("--language", default="hindi_english_mix")
+    ap.add_argument("--no-music", action="store_true")
+    ap.add_argument("--no-voiceover", action="store_true")
+    ap.add_argument("--celebrity", action="store_true")
+    ap.add_argument("--festive", action="store_true")
     args = ap.parse_args()
 
-    model = load_model(cache_folder=args.cache, device=args.device)
+    ctx = IndiaContext(
+        platform=args.platform,
+        language=args.language,
+        has_music=not args.no_music,
+        has_voiceover=not args.no_voiceover,
+        has_celebrity=args.celebrity,
+        festive_context=args.festive,
+    )
 
-    roi = np.load(args.roi) if args.roi else None
-    result = score_video(model, args.video, roi_vertices=roi)
+    profile = score(args.video, cache_folder=args.cache, device=args.device, ctx=ctx)
 
-    print("\n" + json.dumps(result, indent=2))
+    out_str = json.dumps(profile, indent=2, default=float)
+    print(out_str)
+
+    if args.out:
+        Path(args.out).write_text(out_str)
+        print(f"\nProfile saved → {args.out}")
 
 
 if __name__ == "__main__":
