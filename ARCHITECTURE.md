@@ -122,113 +122,152 @@ The install script uses `pip install -e .` on a local `tribev2` package. Meta's 
                     │
                     ▼
 ┌──────────────────────────────────────────────────────┐
-│  LAYER 2: COMPETITOR SIGNALS                         │
-│  Input: manually seeded Meta ads + metadata          │
+│  LAYER 2: COMPETITOR SIGNALS  (Playwright auto-scrape)│
+│  Input: 30 Indian D2C competitor brands              │
+│  (Plum, mCaffeine, Minimalist, Foxtale, SUGAR,       │
+│   MyGlamm, Beardo, The Man Company, Dot&Key, ...)    │
 │                                                      │
-│  Note: Meta Ads Library API exposes limited          │
-│  creative data. Manual curation of ~50 ads           │
-│  is faster and more reliable than API scraping.      │
+│  layer2/scraper.py:                                  │
+│  • Headless Chromium → facebook.com/ads/library      │
+│  • country=IN, English locale forced via headers     │
+│  • Anchor: span:has-text("Library ID") +             │
+│    JS ancestor walk to card-shaped element           │
+│  • Extract: hook (≤80 chars), ad_text, format        │
+│    (image/video/carousel), active state, library_id  │
+│  • Incremental save per brand                        │
+│  • Rate-limited (random scroll + inter-brand pauses) │
 │                                                      │
-│  FAISS index on hook embeddings for novelty          │
-│  → novelty_score = 1 - max_cosine_similarity         │
+│  layer2/build_faiss_index.py:                        │
+│  • Dedupe by (brand, hook)                           │
+│  • all-MiniLM-L6-v2 embed → FAISS IndexFlatIP        │
+│  • novelty_score = 1 - max_cosine_similarity         │
 │                                                      │
-│  Output: competitor_signals.json + FAISS index       │
+│  Output: data/competitor_ads.json,                   │
+│          data/competitor_hooks.faiss,                │
+│          data/competitor_hooks_meta.json             │
 └───────────────────┬──────────────────────────────────┘
                     │
                     ▼
 ┌──────────────────────────────────────────────────────┐
-│  LAYER 3: ANGLE GENERATION + QUALITATIVE SCORING     │
-│  Input: top insights + competitor signals            │
+│  LAYER 3: ANGLE GENERATION (Gemini 3.1 Pro)          │
+│  Input: data/insights.json (themed) +                │
+│         data/competitor_hooks.faiss (novelty)        │
 │                                                      │
-│  Llama-3-8B-Instruct (4-bit) generates 5-10 angles  │
-│  per insight                                         │
+│  layer3/angle_generation.py:                         │
+│  Per theme → 4 distinct angles, each anchored in     │
+│  ONE specific sub-pain. Gemini 3.1 Pro under a       │
+│  system prompt that bakes in the DEFAULT VISUAL      │
+│  AESTHETIC (Indian UGC realism):                     │
 │                                                      │
-│  Scoring (honest version):                           │
-│  • pain_intensity: from BERTopic cluster metrics     │
-│  • novelty_score: FAISS cosine distance              │
-│  • pattern_fit: LLM self-assessed, 0-1               │
-│  • No TRIBE here — TRIBE needs visuals, not text     │
+│    • Talent: real Indian woman (20-35), natural      │
+│      everyday look, minimal makeup, soft glow,       │
+│      slightly imperfect skin texture. NOT a model.   │
+│    • Camera: UGC selfie / influencer iPhone style.   │
+│    • Lighting: warm indoor, soft shadows, NOT        │
+│      studio key-lit.                                 │
+│    • Background: cozy intimate, lamp soft-blurred.   │
+│    • Mood: relatable, like a friend on the other     │
+│      side of the camera.                             │
+│  This default applies unless an angle's mechanic     │
+│  explicitly overrides (e.g. dermatologist format).   │
 │                                                      │
-│  ROI formula: DO NOT use until you have real         │
-│  performance data to calibrate weights.              │
-│  Instead use tiered ranking:                         │
-│    Tier A: high pain + high novelty                  │
-│    Tier B: high pain + low novelty (proven but tired)│
-│    Tier C: low pain (reject)                         │
+│  Each angle:                                         │
+│  • angle_id, hook (≤12 words, Indian-layman voice)   │
+│  • visual_brief (one sentence, concrete)             │
+│  • emotion_arc (e.g. "frustrated → relieved")        │
+│  • format (UGC_demo, before_after, talking_head,     │
+│    transformation_diary, side_by_side_test, etc.)    │
+│  • anchored_sub_pain (verbatim from Layer 1)         │
+│  • matched_product (from theme.matched_products)     │
+│  • rationale                                         │
 │                                                      │
-│  Human selects top 3-5 angles for generation         │
-│                                                      │
-│  Output: ranked_angles.json + scene_graphs.json      │
+│  Output: data/angles.json                            │
 └───────────────────┬──────────────────────────────────┘
                     │
                     ▼
 ┌──────────────────────────────────────────────────────┐
-│  LAYER 3.5: TRIBE PRE-FILTER  ← corrected position  │
-│  Input: storyboard images (SDXL, 4 frames per angle) │
+│  LAYER 3.5: TRIBE NEUROMARKETING PROFILE             │
+│  (NOT a single score — 7-dimensional diagnostic)     │
 │                                                      │
-│  Generate cheap storyboard images first:             │
-│  scene_1.png, scene_2.png, scene_3.png, scene_4.png  │
+│  layer3_5/tribe_scorer.py:                           │
+│  Loads facebook/tribev2 (~1GB checkpoint) and runs   │
+│  predict() on a 15s mp4 → (T=15, V=20484) z-scored   │
+│  BOLD activity on fsaverage5 cortical mesh, TR=1.0s. │
 │                                                      │
-│  TRIBE v2 scores each set of storyboard frames:      │
-│  → neural_encoding_score (predicted memorability)    │
-│  → memory_retention_estimate                         │
-│  → emotional_arousal_profile                         │
-│  → attention_peak_timing                             │
+│  layer3_5/roi_masks.py:                              │
+│  Builds vertex-index masks once (cached as           │
+│  data/roi_mask_fsaverage5.npz) from Schaefer-400     │
+│  network labels + MNI coord proxies (fusiform,       │
+│  amygdala, hippocampus, striatum).                   │
 │                                                      │
-│  Gate: only angles scoring > 0.70 proceed to         │
-│  full video generation. This preserves TRIBE's       │
-│  actual value — filtering wasted GPU compute —       │
-│  without asking it to score text it wasn't           │
-│  trained on.                                         │
+│  layer3_5/neuromarketing_profile.py:                 │
+│  Collapses (T, 20484) into 7 diagnostic dimensions   │
+│  capturing the predicted user journey:               │
 │                                                      │
-│  Output: filtered_angles.json + tribe_scores.json    │
+│    1. ATTENTION CAPTURE       (0-2s, V1+salience+aud)│
+│       Did they orient? Did the scroll break?         │
+│    2. EMOTIONAL RESPONSE                             │
+│       arousal (limbic std), valence (striatum-amyg), │
+│       visceral (insula std)                          │
+│    3. MEMORY ENCODING         (4-10s)                │
+│       hippocampal mean × MTL-FPN coupling ×          │
+│       temporal-network stability                     │
+│    4. COGNITIVE FLUENCY                              │
+│       DMN suppression − FPN load + language network  │
+│    5. BEHAVIORAL INTENT       (10-15s)               │
+│       late striatum × premotor × mPFC-striatum coh.  │
+│    6. CONTEXTUAL FIT (India-aware)                   │
+│       music–emotion coupling, voiceover clarity,     │
+│       face-reward (high for India), platform-aligned │
+│       orienting (Reels expects hook in first 1.5s)   │
+│    7. PRE-REFLEXIVE IMPULSE   (first TR)             │
+│       instant capture, gut valence, surprise/        │
+│       prediction-error                               │
+│                                                      │
+│  Diagnostic flags: low score on any dimension →      │
+│  specific creative-fix from DIAGNOSTIC_PLAYBOOK      │
+│  (e.g. "low fluency → simplify copy, fewer scenes"). │
+│                                                      │
+│  Calibration status flag: "uncalibrated_directional  │
+│  _only" until a labeled reference corpus exists.     │
+│                                                      │
+│  layer3_5/storyboard_to_video.py:                    │
+│  Converts 4 storyboard images → 15s mp4 (Ken Burns   │
+│  zoom-pan + crossfades) so TRIBE has temporal input. │
+│  Pure ffmpeg.                                        │
+│                                                      │
+│  Output per video: data/tribe_predictions/<id>.npy   │
+│                    + JSON profile with 7 dimensions  │
+│                    + diagnostic_flags                │
 └───────────────────┬──────────────────────────────────┘
                     │
                     ▼
 ┌──────────────────────────────────────────────────────┐
 │  LAYER 4: REFERENCE-GUIDED VIDEO GENERATION          │
-│  Input: approved angle + scene graph                 │
+│  (Documented; not autonomously runnable on Mac)      │
 │                                                      │
-│  Step 1 — ArtCraft (human-in-loop, GUI tool):        │
-│  • Block each scene using 3D compositing             │
-│  • Mannequin posing for character consistency        │
-│  • Set lighting, depth, framing per scene            │
-│  • Export: 4 reference images (one per scene)        │
+│  Step 1 — ArtCraft (human, GUI):                     │
+│  • Scene blocking, mannequin posing, lighting        │
+│  • Export: 4 reference images per ad                 │
 │                                                      │
-│  Step 2 — Wan 2.1 Turbo (image-to-video):           │
-│  • Input: reference image + motion prompt            │
-│  • Generate ~5s clip per scene                       │
-│  • Image-to-video gives far better consistency       │
-│    than text-to-video for character/environment      │
+│  Step 2 — Wan 2.1 Turbo (image-to-video):            │
+│  • Reference image + motion prompt → ~5s clip        │
+│  • Slow on Mac MPS (~10-20 min/scene); cloud GPU rec │
 │                                                      │
 │  Step 3 — FFmpeg assembly:                           │
-│  • Stitch 4 clips → 15-18s draft                    │
-│  • Add voice (gTTS or ElevenLabs)                   │
-│  • Add text overlays                                 │
+│  • Stitch 4 clips → 15s; voice (gTTS) + text overlay │
 │                                                      │
-│  Step 4 — UGC post-processing:                      │
-│  • subtle_grain(0.15)                               │
-│  • handheld_stabilize(minimal)                       │
-│  • natural_color_grade                               │
+│  Step 4 — UGC post-processing:                       │
+│  • Subtle grain, handheld stabilize, natural grade   │
 │                                                      │
-│  Step 5 — TRIBE final score (diagnostic, not gate):  │
-│  • Score final video frames + audio together         │
-│  • Compute score_delta:                              │
-│    storyboard_tribe_score - final_video_tribe_score  │
+│  Step 5 — TRIBE final profile (diagnostic, not gate):│
+│  • Re-score finished video, compute score_delta vs   │
+│    storyboard profile per dimension                  │
+│  • Flag for human review if any dim drops > 0.15     │
 │  • Never auto-reject — compute is already spent      │
-│  • Flag for human review if delta > 0.15             │
-│    (signals generation failed to execute concept)    │
-│  • Log delta across videos to calibrate:             │
-│    high delta consistently → fix generation params   │
-│    low delta consistently → storyboard gate reliable │
 │                                                      │
-│  Output: draft_ang001.mp4 + generation_metadata.json │
-│  {                                                   │
-│    "storyboard_tribe_score": 0.84,                   │
-│    "final_tribe_score": 0.81,                        │
-│    "score_delta": 0.03,   // good — concept held     │
-│    "flag_for_review": false                          │
-│  }                                                   │
+│  Output: draft_<angle_id>.mp4 +                      │
+│          generation_metadata.json                    │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -260,81 +299,80 @@ that TRIBE scores correlate with your actual ad performance data.
 
 ---
 
-## Lean Model Stack
+## Realised Model Stack
 
-| Component | Model | Why keep |
-|-----------|-------|----------|
-| Insight clustering | BERTopic + all-MiniLM-L6-v2 | Lightweight, proven on short consumer text |
-| Novelty filtering | FAISS + Sentence-Transformers | Fast, no GPU needed |
-| Angle generation | Llama-3-8B-Instruct (4-bit) | Strong reasoning, 8GB VRAM |
-| Storyboard generation | SDXL Turbo | Fast, cheap, good enough for TRIBE input |
-| Neural scoring | TRIBE v2 (local) | Legitimate fMRI-grounded scoring on visuals |
-| Scene blocking | ArtCraft (GUI) | Character consistency across scenes |
-| Video generation | Wan 2.1 Turbo (image-to-video) | Better control than text-to-video |
-| Assembly | FFmpeg | No alternative needed |
+| Component | Model / Tool | Where it runs |
+|-----------|------|----------|
+| Per-text concern extraction | Gemini Flash | layer1, project venv (Python 3.14) |
+| Concern clustering + product fit | sentence-transformers `all-MiniLM-L6-v2` + sklearn AgglomerativeClustering | layer1 |
+| Sub-pain + theme labeling | Gemini 3.1 Pro | layer1 |
+| Competitor scraping | Playwright (Chromium) | layer2-venv (Python 3.12) |
+| Hook novelty index | sentence-transformers + FAISS | layer2 |
+| Angle generation | Gemini 3.1 Pro (with Indian UGC aesthetic baked into system prompt) | layer3 |
+| Neural scoring | TRIBE v2 + Schaefer-400 ROI masks via nilearn | tribe-venv at `/Users/diyasaraf/tribev2/venv/` |
+| Storyboard → 15s video | FFmpeg Ken Burns + crossfades | shell |
+| Scene blocking (manual) | ArtCraft (Rust GUI) | desktop |
+| Image-to-video | Wan 2.1 Turbo | not installed (cloud GPU recommended) |
+| Final assembly | FFmpeg | shell |
 
-**Removed from original spec:** GoEmotions (redundant with SBERT), AnimateDiff (Wan 2.1 image-to-video handles motion better with references).
+**Dropped from original spec:** GoEmotions (SBERT subsumes it); AnimateDiff (Wan 2.1 image-to-video handles motion); Llama-3-8B for angles (Gemini Pro is cheaper, simpler, and we already have the auth wired up); BERTopic (replaced with sentence-transformers + Agglomerative — same outcome, less brittle).
 
----
-
-## Build Order (2 Weeks)
-
-### Week 1: Insight → Angle → Scene Graph
-```
-Day 1-2: BERTopic pipeline on existing Reddit data
-         → insights.json with pain_point, intensity, quotes
-
-Day 3-4: Competitor hook library
-         → manual seed 50 ads → FAISS index → novelty scoring
-
-Day 5-6: Llama-3-8B angle generator + qualitative tier ranking
-         → Streamlit review UI (human selects top angles)
-
-Day 7:   Scene graph builder
-         → structured 4-scene brief per approved angle
-```
-
-### Week 2: Storyboard → TRIBE Gate → Video
-```
-Day 8-9: SDXL storyboard generation (4 frames per angle)
-         → TRIBE v2 scoring pipeline
-         → threshold filter (>0.70 proceeds)
-
-Day 10-11: ArtCraft reference blocking workflow
-           → document the human steps clearly
-           → Wan 2.1 image-to-video per scene
-
-Day 12-13: FFmpeg assembly + UGC post-processing
-           → voice layer (gTTS for now)
-           → text overlay renderer
-
-Day 14:   End-to-end test on 3 insights
-          → validate TRIBE storyboard scores vs final video quality
-          → document what breaks
-```
+**Indian-context defaults baked in (don't re-litigate):**
+- Layer 1 voice prompt: Indian layman, casual, no forced Hindi, no clinical jargon
+- Layer 1 quote anchoring: real Reddit quotes passed into the prompt as voice reference
+- Layer 3 visual aesthetic: Indian UGC realism (iPhone selfie register, warm indoor lighting, natural everyday talent)
+- Layer 3.5 contextual fit: weighs music–emotion coupling, voiceover clarity, face reward (high for India), Reels-aligned orienting (hook in first 1.5s)
 
 ---
 
-## Open Questions Before Building
+## What's Built vs Pending
 
-1. **TRIBE model provenance** — Is the local `tribev2` package the actual Meta weights or a reimplementation? Run it on a known high/low quality ad pair and check if scores align with intuition before trusting it in the pipeline.
+### ✅ Built (and either running or smoke-tested)
+- `layer1/insight_mining.py` — full hierarchical pipeline with checkpointing + retry+backoff on Gemini Pro 504s + incremental save of themes
+- `layer1/smoke_test.py` — random-N sample variant; passed clean on 500-unit run
+- `layer2/scraper.py` — Playwright Ads Library scraper, English-locale-forced, ancestor-walk parsing
+- `layer2/build_faiss_index.py` — dedupe + embed + FAISS hook index
+- `layer2/competitor_brands.py` — 30 Indian D2C competitors curated
+- `layer3/angle_generation.py` — Gemini Pro angle generator with Indian UGC aesthetic baked in
+- `layer3_5/tribe_scorer.py` — TribeModel.predict wrapper with device auto-detect
+- `layer3_5/neuromarketing_profile.py` — 7-dim profile (India-aware) with diagnostic playbook
+- `layer3_5/roi_masks.py` — vertex-index mask builder; ✅ run, all 16 ROIs populated
+- `layer3_5/storyboard_to_video.py` — FFmpeg Ken Burns + crossfade utility
 
-2. **TRIBE inference latency** — If scoring 4 storyboard images takes >30s, reconsider whether it's worth the pre-filter step or if it's better used only as a final validator.
+### 🟡 In flight (background)
+- Layer 1 full run (24,825 units) — extracting at ~70-80% as of pause; saves to `data/insights.json`
+- Layer 2 full scrape (30 brands × 30 ads ≈ 900) — saves to `data/competitor_ads.json`
 
-3. **ArtCraft API layer** — The repo has API endpoints. Worth checking if scene blocking can be partially scripted, or whether it remains fully manual.
+### ❌ Pending (need human or external resource)
+- **Reference corpus** for TRIBE calibration — 30-50 labelled ads (high/medium/low historical CTR) to fit isotonic regression converting raw z-scored profile dimensions → business-meaningful percentiles. Until this exists, all profiles are flagged `uncalibrated_directional_only`.
+- **Wan 2.1 Turbo install** — ~10GB model, slow inference on Mac MPS (~10-20 min/scene). Recommend cloud GPU. Not autonomously installable overnight.
+- **End-to-end test on a real ad video** — needs a sample 15s mp4 to run through the full TRIBE → 7-dim profile pipeline and validate dimension behaviour against intuition.
 
-4. **Reddit data quality** — What category/product scope is the existing scraped data? Determines whether BERTopic will produce clean clusters or noisy ones.
+---
+
+## On the ROI Formula (still applies)
+
+The original spec's weighted ROI formula is uncalibrated. Use qualitative tiers (Tier A high pain + high novelty, Tier B high pain + low novelty, Tier C reject) until 10+ generated ads have run live and weights can be fit from real CTR data. TRIBE profile dimensions go into that fit later, not as a priori weights.
+
+---
+
+## Open Questions
+
+1. **TRIBE on Mac MPS** — Untested at runtime as of session pause. The model loads fine; predict() may be too slow for iteration. May need cloud GPU (RunPod / Colab A100) for production scoring.
+2. **ROI mask quality** — Schaefer-400 + MNI coord proxies are usable defaults. Research-grade work (Glasser MMP1.0, fine-grained anatomical labels) would improve fusiform/striatum precision.
+3. **Reference corpus sourcing** — Do we have historical Mamaearth Meta ads with CTR / hook-retention metrics that can serve as the labelled corpus? That's the unblock for calibration.
+4. **Layer 4 hardware path** — Is Wan 2.1 inference on cloud GPU acceptable, or do we need to keep generation local for IP / cost reasons?
 
 ---
 
 ## What This Engine Actually Is
 
-Not a fully automated ad generation system. At current model capability:
+Not a fully autonomous ad generation system. At current capability:
 
 ```
-Automated:   Reddit clustering → angle scoring → storyboard gen → TRIBE gate
-Human:       Angle selection → ArtCraft scene blocking → final approval
-Automated:   Video generation → assembly → UGC filters → output
+Automated:  Reddit → insights → angles → storyboard → 15s video → TRIBE 7-dim profile
+Human:      angle selection · ArtCraft scene blocking · final approval
+Automated:  video generation · assembly · UGC filters · TRIBE re-score · diagnostic flags
 ```
 
-The human steps are not a weakness. They're where creative judgment should live. The engine's value is compressing the research-to-brief cycle from days to minutes, and filtering bad concepts before they consume GPU time.
+The human steps aren't weakness — they're where creative judgement lives. The engine's value is two-fold: (1) compressing the research-to-brief cycle from days to minutes by surfacing real Indian user pain in their own language, grounded in actual product portfolio fit; (2) catching weak concepts early — before storyboards become videos, and before videos get spend.
