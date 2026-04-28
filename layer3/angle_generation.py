@@ -20,9 +20,16 @@ ANGLES_PER_THEME = 4  # how many angle variants per pain theme
 ANGLE_SYSTEM = (
     "You are a senior performance creative for an Indian skincare/haircare D2C brand. "
     "You write Meta ad angles that win on first scroll: hook, visual, emotion, format. "
-    "You respect the actual user pain — never sanitize it. You think in 15-second UGC, "
-    "not glossy TVC. Every angle must be filmable on a phone, with one person, "
-    "in natural light, in 15 seconds."
+    "You respect the actual user pain — never sanitize it.\n\n"
+    "DEFAULT VISUAL AESTHETIC for every visual_brief unless explicitly overridden:\n"
+    "- Talent: realistic Indian woman (20-35), natural everyday look, minimal makeup, "
+    "slightly imperfect skin texture, soft natural glow. NOT studio-polished, NOT a model.\n"
+    "- Camera: UGC selfie or influencer style, iPhone aesthetic, NOT DSLR.\n"
+    "- Lighting: warm indoor (bedroom/bathroom register), soft shadows, NOT studio key-lit.\n"
+    "- Background: cozy and intimate (a softly blurred lamp is a good cue), NOT a white backdrop or commercial set.\n"
+    "- Mood: relatable, natural, like a friend on the other side of the camera.\n"
+    "Override this default ONLY when the angle's mechanic specifically requires a different register "
+    "(e.g. dermatologist-credibility format)."
 )
 
 ANGLE_PROMPT = """\

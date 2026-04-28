@@ -54,18 +54,22 @@ SCHAEFER_NETWORK_MAP = {
 SCHAEFER_REGION_MAP = {
     "premotor":  ["MotorA", "PrCv"],
     "auditory":  ["TempPole", "STG", "Aud"],
-    "fusiform":  ["FusG"],
     "ofc":       ["OFC", "ofc"],
     "mpfc":      ["PFCm", "PFCmp", "FrMed"],
     "insula":    ["Ins"],
+    # Note: Schaefer-400 has no explicit fusiform label. We use a coordinate
+    # proxy below for FFA.
 }
 
-# Subcortical centroids (MNI mm). We project to nearest surface vertices.
+# Subcortical / coordinate-proxy centroids (MNI mm).
+# Even cortical regions without explicit Schaefer labels (fusiform face area)
+# can be approximated by nearest-surface-vertex search.
 SUBCORTICAL_MNI = {
     "amygdala":          (24, -2, -20),
     "hippocampus":       (28, -22, -10),
     "striatum":          (12, 6, 0),
-    "subcortical_proxy": (8, -6, -4),  # mid-thalamus surrogate
+    "subcortical_proxy": (8, -6, -4),    # mid-thalamus surrogate
+    "fusiform":          (40, -55, -20), # right FFA peak coord (Kanwisher 1997)
 }
 
 

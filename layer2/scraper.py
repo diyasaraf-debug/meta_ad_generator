@@ -58,83 +58,104 @@ async def scrape_one_brand(page, brand: str, limit: int) -> List[Dict]:
     url = build_url(brand)
     print(f"  → {brand}: {url}")
     await page.goto(url, timeout=PER_PAGE_TIMEOUT_MS)
+    await page.wait_for_timeout(3000)
 
-    # Dismiss any cookie banner that pops up
-    try:
-        await page.locator('button:has-text("Allow all cookies"),button:has-text("Decline optional cookies")').first.click(timeout=5000)
-    except Exception:
-        pass
+    # Dismiss cookie banner — try many variants, English + Hindi
+    cookie_sels = [
+        'button:has-text("Allow all cookies")',
+        'button:has-text("Decline optional cookies")',
+        'button:has-text("Accept All")',
+        '[aria-label="Allow all cookies"]',
+        '[aria-label="Decline optional cookies"]',
+    ]
+    for sel in cookie_sels:
+        try:
+            await page.locator(sel).first.click(timeout=2000)
+            break
+        except Exception:
+            continue
+    await page.wait_for_timeout(2000)
 
-    # Wait for ad cards to mount. Meta uses class-mangled divs — we use role/text
-    # heuristics instead of brittle class names.
+    # Wait for ad cards to mount. Meta's class names are mangled, so we anchor
+    # on the "Library ID" span (one per ad) and climb to the card boundary.
     try:
-        await page.wait_for_selector('text=Library ID', timeout=20_000)
+        await page.wait_for_selector('span:has-text("Library ID")', timeout=20_000)
     except Exception:
         print(f"  [warn] no ad cards found for {brand}")
         return []
 
-    # Scroll until we have enough cards or no more loaded
+    # Scroll until we have enough Library ID anchors or no more loaded
     last_count = 0
     stable_loops = 0
     while True:
-        cards = await page.locator('div:has-text("Library ID")').all()
-        if len(cards) >= limit:
+        n = await page.locator('span:has-text("Library ID")').count()
+        if n >= limit:
             break
-        if len(cards) == last_count:
+        if n == last_count:
             stable_loops += 1
             if stable_loops >= 3:
                 break
         else:
             stable_loops = 0
-        last_count = len(cards)
+        last_count = n
         await page.mouse.wheel(0, 4000)
         await page.wait_for_timeout(int(random.uniform(*SCROLL_PAUSE) * 1000))
 
-    cards = await page.locator('div:has-text("Library ID")').all()
-    cards = cards[:limit]
-    print(f"    loaded {len(cards)} ad cards")
+    n_cards = min(await page.locator('span:has-text("Library ID")').count(), limit)
+    print(f"    loaded {n_cards} ad cards")
 
-    # Extract text content per card. Meta's structure: each card is a div block
-    # with the ad text, library ID, runtime metadata, and a media region.
+    # Climb each Library ID span to the card-shaped ancestor (width≥300, height≥300)
+    # and dump full ad metadata via a single page.evaluate() — much faster than
+    # iterating with multiple awaits.
+    raw_ads = await page.evaluate("""(maxN) => {
+        const spans = Array.from(document.querySelectorAll('span'))
+            .filter(s => s.textContent && s.textContent.trim().startsWith('Library ID'));
+        const seen = new Set();
+        const out = [];
+        for (const span of spans) {
+            if (out.length >= maxN) break;
+            let n = span;
+            // walk up until card-shaped element found
+            while (n && (n.offsetWidth < 300 || n.offsetHeight < 250)) n = n.parentElement;
+            if (!n || seen.has(n)) continue;
+            seen.add(n);
+            const text = n.innerText || "";
+            const hasVideo = !!n.querySelector('video');
+            const hasMultipleImg = (n.querySelectorAll('img').length > 2);
+            const fmt = hasVideo ? 'video' : (hasMultipleImg ? 'carousel' : 'image');
+            out.push({inner_text: text, format: fmt});
+        }
+        return out;
+    }""", limit)
+
     ads: List[Dict] = []
-    for i, card in enumerate(cards):
-        try:
-            text_blob = await card.inner_text()
-        except Exception:
-            continue
+    for raw in raw_ads:
+        text_blob = raw["inner_text"]
         lines = [ln.strip() for ln in text_blob.split("\n") if ln.strip()]
-        # Heuristic parse:
-        library_id = next((ln.replace("Library ID:", "").strip()
-                           for ln in lines if ln.startswith("Library ID")), None)
-        # The body text is usually the longest non-meta line
+        library_id = None
+        for ln in lines:
+            if ln.startswith("Library ID"):
+                library_id = ln.replace("Library ID:", "").replace("Library ID", "").strip()
+                break
         meta_keywords = ("Library ID", "Started running", "Active", "Inactive",
-                         "Platforms", "Categories", "See ad details", "See summary details")
+                         "Platforms", "Categories", "See ad details",
+                         "See summary details", "Sponsored", "Open Drop-down",
+                         "ads use this creative", "Show more", "Translation",
+                         "Show less", "View ad in", "Why am I seeing")
         body_candidates = [ln for ln in lines
                            if not any(k in ln for k in meta_keywords) and len(ln) > 30]
         body = body_candidates[0] if body_candidates else (lines[0] if lines else "")
         hook = body[:80].rstrip()
-
-        # Format detection: presence of video / image / carousel cues
-        fmt = "image"
-        try:
-            if await card.locator("video").count() > 0:
-                fmt = "video"
-            elif await card.locator('div[aria-label*="Carousel"]').count() > 0:
-                fmt = "carousel"
-        except Exception:
-            pass
-
-        # Active / runtime metadata
-        is_active = any("Active" in ln for ln in lines[:6])
+        is_active = any("Active" in ln for ln in lines[:8])
 
         ads.append({
             "brand": brand,
             "library_id": library_id,
             "hook": hook,
             "ad_text": body,
-            "format": fmt,
+            "format": raw["format"],
             "active": is_active,
-            "raw_lines": lines[:30],     # for debugging if parser misses fields
+            "raw_lines": lines[:30],
         })
 
     return ads
@@ -148,7 +169,8 @@ async def run(brands: List[str], limit_per_brand: int, headless: bool = True) ->
         browser = await p.chromium.launch(headless=headless)
         ctx = await browser.new_context(
             viewport={"width": 1366, "height": 900},
-            locale="en-IN",
+            locale="en-US",
+            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
             user_agent=(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
