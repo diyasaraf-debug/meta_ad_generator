@@ -57,13 +57,34 @@ Allowlist on Bash/Edit/Write/Read/WebFetch within this project. Deny on git push
 
 ## What's blocked or pending
 
-### TRIBE v2 install — BLOCKED on PyPI network issues
+### TRIBE v2 — INSTALLED ✅ at `/Users/diyasaraf/tribev2/venv/` (user manually installed via manager's script)
+- Verified: `from tribev2 import TribeModel` imports clean
+- torch 2.6.0, MPS (Apple GPU) available
+- Use this venv for any TRIBE work: `/Users/diyasaraf/tribev2/venv/bin/python3`
+- **Our `tribe-venv/` in project is dead weight** — can delete (failed PyPI installs)
+- Next step (Layer 3.5): write a wrapper that scores SDXL storyboard images using `TribeModel.from_pretrained("facebook/tribev2", cache_folder="./cache")`
+
+---
+
+### Old TRIBE install attempts in project — failed, kept for context
 - `vendor/tribev2/` cloned from facebookresearch/tribev2
-- `tribe-venv/` created on Python 3.12 (TRIBE pins old `neuralset==0.0.2` which won't have wheels for 3.14)
-- Multiple install attempts failed with `Connection reset by peer` and timeouts fetching setuptools from PyPI
-- HF page confirms: **NO HF token needed for inference** (Llama-3.2 access only required for training)
-- Recommended retry path: `tribe-venv/bin/pip install --no-build-isolation -e ./vendor/tribev2` after setuptools is in
-- TRIBE is Layer 3.5 — not blocking Layers 1/2/3 which can be built without it
+- `tribe-venv/` created on Python 3.12 with setuptools+wheel manually downloaded via curl (PyPI `/simple/` was unreachable)
+- 3 install attempts failed with `Connection reset by peer` errors fetching neuralset, pyarrow, etc.
+- The failures are network-side (PyPI files.pythonhosted.org dropping connections mid-stream on large files), not a TRIBE config issue
+- Confirmed via curl: PyPI JSON API works, but pip's `/simple/` index keeps reset-connecting
+- HF confirmed: **NO HF token needed for inference** (Llama-3.2 only for training)
+
+**Recommended retry on stable network:**
+```bash
+cd "/Users/diyasaraf/Documents/Claude/Projects/Meta ad generation"
+tribe-venv/bin/pip install --no-build-isolation --resume-retries 30 -e ./vendor/tribev2
+# Then verify:
+tribe-venv/bin/python3 -c "from tribev2 import TribeModel; print('OK')"
+```
+
+If `/simple/` keeps failing, manually pre-download wheels from `https://files.pythonhosted.org/...` URLs (PyPI JSON API gives them) and `pip install <local-wheel>` — that worked for setuptools.
+
+TRIBE is Layer 3.5 — Layers 1/2/3 don't depend on it.
 
 ### Wan 2.1 — install attempted, also network-dependent
 - `wan-venv/` created
@@ -125,6 +146,25 @@ Allowlist on Bash/Edit/Write/Read/WebFetch within this project. Deny on git push
 - Reddit data: `/Users/diyasaraf/Documents/Claude/Projects/FAQ content pipeline/data/bpc_pipeline.db` → `reddit_posts` table (8,894 posts)
 - Same DB → `products` table (1,510 products)
 - TRIBE source: `vendor/tribev2/`
+
+---
+
+## To push to GitHub when you wake up
+
+Local commit is already done. To push:
+
+```bash
+cd "/Users/diyasaraf/Documents/Claude/Projects/Meta ad generation"
+gh auth login   # interactive — choose GitHub.com, HTTPS, browser auth
+gh repo create meta-ad-engine --private --source=. --push
+```
+
+That's it — one command after auth. If you prefer pushing to an existing remote:
+
+```bash
+git remote add origin <your-remote-url>
+git push -u origin main
+```
 
 ---
 
