@@ -57,12 +57,13 @@ Allowlist on Bash/Edit/Write/Read/WebFetch within this project. Deny on git push
 
 ## What's blocked or pending
 
-### TRIBE v2 — INSTALLED ✅ at `/Users/diyasaraf/tribev2/venv/` (user manually installed via manager's script)
-- Verified: `from tribev2 import TribeModel` imports clean
-- torch 2.6.0, MPS (Apple GPU) available
-- Use this venv for any TRIBE work: `/Users/diyasaraf/tribev2/venv/bin/python3`
-- **Our `tribe-venv/` in project is dead weight** — can delete (failed PyPI installs)
-- Next step (Layer 3.5): write a wrapper that scores SDXL storyboard images using `TribeModel.from_pretrained("facebook/tribev2", cache_folder="./cache")`
+### TRIBE v2 — INSTALLED ✅ but BLOCKED on Mac for video inference
+- Install: `/Users/diyasaraf/tribev2/venv/` (manager's script)
+- Imports + checkpoint download work fine; ROI mask file built; profile pipeline tested on synthetic data
+- **Hard blocker found in e2e test**: `neuralset` video feature extractor (V-JEPA2) does `model.model.to(self.image.device)` where device is hardcoded to `cuda`. On Mac → `AssertionError: Torch not compiled with CUDA enabled`
+- TRIBE README warned about A100 requirement — confirmed at runtime
+- **Path forward**: run TRIBE on cloud GPU (Colab A100, RunPod). Local Mac dev for everything else; only TRIBE scoring goes to cloud
+- Alternative: patch `neuralset/extractors/video.py` to honour a CPU/MPS device override (untested, may break other code paths)
 
 ---
 

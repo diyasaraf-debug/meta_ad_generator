@@ -37,6 +37,9 @@ from pathlib import Path
 from typing import List, Dict
 from urllib.parse import quote_plus
 
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from common.tracing import log_event, new_trace_id, timed  # noqa: E402
+
 OUT_PATH = Path(__file__).parent.parent / "data" / "competitor_ads.json"
 
 ADS_PER_BRAND_DEFAULT = 30
@@ -53,7 +56,7 @@ def build_url(brand: str) -> str:
     )
 
 
-async def scrape_one_brand(page, brand: str, limit: int) -> List[Dict]:
+async def scrape_one_brand(page, brand: str, limit: int, trace_id: str | None = None) -> List[Dict]:
     """Navigate to the brand's Ads Library page, scroll, return parsed ad records."""
     url = build_url(brand)
     print(f"  → {brand}: {url}")
@@ -128,6 +131,9 @@ async def scrape_one_brand(page, brand: str, limit: int) -> List[Dict]:
         return out;
     }""", limit)
 
+    log_event("layer2", "brand_scraped", trace_id=trace_id, brand=brand,
+              ads_loaded=n_cards, limit=limit)
+
     ads: List[Dict] = []
     for raw in raw_ads:
         text_blob = raw["inner_text"]
@@ -161,7 +167,7 @@ async def scrape_one_brand(page, brand: str, limit: int) -> List[Dict]:
     return ads
 
 
-async def run(brands: List[str], limit_per_brand: int, headless: bool = True) -> List[Dict]:
+async def run(brands: List[str], limit_per_brand: int, headless: bool = True, trace_id: str | None = None) -> List[Dict]:
     from playwright.async_api import async_playwright
 
     all_ads: List[Dict] = []
@@ -181,14 +187,15 @@ async def run(brands: List[str], limit_per_brand: int, headless: bool = True) ->
 
         for i, brand in enumerate(brands):
             try:
-                ads = await scrape_one_brand(page, brand, limit_per_brand)
+                ads = await scrape_one_brand(page, brand, limit_per_brand, trace_id=trace_id)
                 all_ads.extend(ads)
-                # Incremental save so a crash mid-run doesn't lose everything
                 OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
                 OUT_PATH.write_text(json.dumps(all_ads, indent=2, ensure_ascii=False))
                 print(f"    saved {len(all_ads)} total ads → {OUT_PATH}")
             except Exception as e:
                 print(f"  [error] {brand}: {e}")
+                log_event("layer2", "brand_error", trace_id=trace_id, brand=brand,
+                          error_type=type(e).__name__, error_msg=str(e)[:200])
             if i < len(brands) - 1:
                 pause = random.uniform(*INTER_BRAND_PAUSE)
                 print(f"  sleeping {pause:.1f}s ...")
@@ -210,8 +217,13 @@ def main():
 
     brands = [args.brand] if args.brand else COMPETITOR_BRANDS
 
+    trace_id = new_trace_id("layer2")
+    log_event("layer2", "run_start", trace_id=trace_id, n_brands=len(brands), limit=args.limit)
+    print(f"[trace_id={trace_id}]")
+
     import asyncio
-    ads = asyncio.run(run(brands, args.limit, headless=not args.headed))
+    ads = asyncio.run(run(brands, args.limit, headless=not args.headed, trace_id=trace_id))
+    log_event("layer2", "run_complete", trace_id=trace_id, n_ads=len(ads))
     print(f"\nDone. {len(ads)} total ads scraped → {OUT_PATH}")
 
 

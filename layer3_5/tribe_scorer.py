@@ -29,11 +29,13 @@ from typing import Optional
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from neuromarketing_profile import (  # noqa: E402
     IndiaContext,
     REQUIRED_ROIS,
     build_profile,
 )
+from common.tracing import log_event, new_trace_id, timed  # noqa: E402
 
 EXPECTED_VERTICES = 20484
 EXPECTED_TR = 1.0
@@ -82,20 +84,32 @@ def score(
     device: str = "auto",
     ctx: Optional[IndiaContext] = None,
     save_raw: bool = True,
+    trace_id: Optional[str] = None,
 ) -> dict:
-    model = load_model(cache_folder=cache_folder, device=device)
-    roi = load_roi()
+    if trace_id is None:
+        trace_id = new_trace_id("layer3_5")
+    log_event("layer3_5", "score_start", trace_id=trace_id, video_path=str(video_path))
+
+    with timed("layer3_5.load_model", trace_id=trace_id, device=device):
+        model = load_model(cache_folder=cache_folder, device=device)
+    with timed("layer3_5.load_roi", trace_id=trace_id):
+        roi = load_roi()
 
     print(f"  Building events from {video_path} ...")
-    events = model.get_events_dataframe(video_path=str(Path(video_path).resolve()))
+    with timed("layer3_5.get_events", trace_id=trace_id):
+        events = model.get_events_dataframe(video_path=str(Path(video_path).resolve()))
 
     print("  Running predict() ...")
-    preds, _segments = model.predict(events=events, verbose=True)
-    T, n_vertices = preds.shape
+    with timed("layer3_5.predict", trace_id=trace_id, video=Path(video_path).name) as ev:
+        preds, _segments = model.predict(events=events, verbose=True)
+        T, n_vertices = preds.shape
+        ev.set(T=int(T), n_vertices=int(n_vertices))
     print(f"  preds shape: {preds.shape}  (TR={EXPECTED_TR}s)")
 
     if n_vertices != EXPECTED_VERTICES:
         print(f"[warn] Vertex count {n_vertices} != expected {EXPECTED_VERTICES}")
+        log_event("layer3_5", "vertex_count_mismatch", trace_id=trace_id,
+                  expected=EXPECTED_VERTICES, got=int(n_vertices))
 
     if save_raw:
         raw_dir = Path(__file__).parent.parent / "data" / "tribe_predictions"
@@ -104,10 +118,14 @@ def score(
         np.save(raw_path, preds)
         print(f"  Raw preds saved → {raw_path}")
 
-    profile = build_profile(preds, roi, ctx=ctx)
+    with timed("layer3_5.build_profile", trace_id=trace_id):
+        profile = build_profile(preds, roi, ctx=ctx)
     profile["video_path"] = str(Path(video_path).resolve())
     profile["preds_shape"] = list(preds.shape)
     profile["tr_seconds"] = EXPECTED_TR
+    profile["trace_id"] = trace_id
+    log_event("layer3_5", "score_complete", trace_id=trace_id,
+              n_diagnostic_flags=len(profile.get("diagnostic_flags", [])))
     return profile
 
 

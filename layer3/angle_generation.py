@@ -5,8 +5,12 @@ Each angle: hook, visual brief, emotion arc, format, rationale.
 """
 
 import json
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from common.tracing import log_event, new_trace_id, timed  # noqa: E402
 
 from gemini_client import generate
 
@@ -63,7 +67,7 @@ Return ONLY a JSON array of {n} angles. No markdown, no prose.
 """
 
 
-def generate_angles_for_theme(theme: dict) -> list[dict]:
+def generate_angles_for_theme(theme: dict, trace_id: str | None = None) -> list[dict]:
     sub_pains_block = "\n".join(
         f'- ({sp["cluster_size"]}) {sp["user_voice"]}'
         for sp in theme["sub_pains"][:6]
@@ -80,28 +84,39 @@ def generate_angles_for_theme(theme: dict) -> list[dict]:
         n=ANGLES_PER_THEME,
     )
 
-    result = generate({
-        "system": ANGLE_SYSTEM,
-        "prompt": prompt,
-        "model": "gemini-3.1-pro-preview",
-        "response_mime_type": "application/json",
-    })
+    with timed("layer3.generate_angles", trace_id=trace_id,
+               theme_id=theme.get("theme_id"),
+               core_theme=theme.get("core_theme"),
+               n_sub_pains=len(theme.get("sub_pains", []))) as ev:
+        result = generate({
+            "system": ANGLE_SYSTEM,
+            "prompt": prompt,
+            "model": "gemini-3.1-pro-preview",
+            "response_mime_type": "application/json",
+        })
 
-    if not result.get("ok"):
-        return []
-    try:
-        angles = json.loads(result["text"])
-        if not isinstance(angles, list):
+        if not result.get("ok"):
+            ev.set(success=False, error="generate_returned_not_ok",
+                   fallback_used="empty_list")
             return []
-        # Tag with parent theme
-        for a in angles:
-            a["theme_id"] = theme["theme_id"]
-            a["core_theme"] = theme["core_theme"]
-            a["theme_frequency"] = theme["frequency_score"]
-        return angles
-    except Exception as e:
-        print(f"  Parse error for {theme['theme_id']}: {e}")
-        return []
+        try:
+            angles = json.loads(result["text"])
+            if not isinstance(angles, list):
+                ev.set(success=False, error="non_list_response",
+                       fallback_used="empty_list")
+                return []
+            for a in angles:
+                a["theme_id"] = theme["theme_id"]
+                a["core_theme"] = theme["core_theme"]
+                a["theme_frequency"] = theme["frequency_score"]
+                a["trace_id"] = trace_id
+            ev.set(success=True, n_angles=len(angles))
+            return angles
+        except Exception as e:
+            ev.set(success=False, error="json_parse_failed", error_msg=str(e)[:200],
+                   fallback_used="empty_list")
+            print(f"  Parse error for {theme['theme_id']}: {e}")
+            return []
 
 
 def main():
@@ -110,17 +125,21 @@ def main():
         return
 
     themes = json.loads(INSIGHTS_PATH.read_text())
-    print(f"Layer 3: Angle Generation")
+    trace_id = new_trace_id("layer3")
+    print(f"Layer 3: Angle Generation  [trace_id={trace_id}]")
     print(f"  Loaded {len(themes)} themes from {INSIGHTS_PATH}\n")
+    log_event("layer3", "run_start", trace_id=trace_id, n_themes=len(themes))
 
     all_angles = []
     for i, theme in enumerate(themes):
         print(f"  [{i+1}/{len(themes)}] {theme['core_theme']} (n={theme.get('total_units', '?')}) ...")
-        angles = generate_angles_for_theme(theme)
+        angles = generate_angles_for_theme(theme, trace_id=trace_id)
         print(f"    → {len(angles)} angles")
         all_angles.extend(angles)
-        time.sleep(0.5)  # gentle rate limit on Pro
+        time.sleep(0.5)
 
+    log_event("layer3", "run_complete", trace_id=trace_id,
+              n_angles=len(all_angles), n_themes=len(themes))
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(all_angles, indent=2, ensure_ascii=False))
     print(f"\nSaved {len(all_angles)} angles → {OUT_PATH}")

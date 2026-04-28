@@ -5,11 +5,15 @@ Layer 1: Insight Mining
 import json
 import re
 import sqlite3
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from common.tracing import hash_input, log_event, new_trace_id, timed  # noqa: E402
 
 from gemini_client import generate
 
@@ -104,42 +108,82 @@ TEXTS:
 """
 
 
-def extract_concerns_batch(units: list[dict]) -> list[str | None]:
+def extract_concerns_batch(units: list[dict], trace_id: str | None = None) -> list[str | None]:
     texts_block = "\n".join(
         f"{i+1}. {u['text'][:300]}" for i, u in enumerate(units)
     )
     prompt = EXTRACT_PROMPT_TEMPLATE.format(texts=texts_block)
-    result = generate({
-        "system": EXTRACT_SYSTEM,
-        "prompt": prompt,
-        "prefer_flash": True,
-        "response_mime_type": "application/json",
-    })
-    if not result.get("ok"):
-        return [None] * len(units)
-    try:
-        concerns = json.loads(result["text"])
-        if not isinstance(concerns, list):
+    with timed("layer1.extract_batch", trace_id=trace_id,
+               batch_size=len(units), input_hash=hash_input(prompt)) as ev:
+        result = generate({
+            "system": EXTRACT_SYSTEM,
+            "prompt": prompt,
+            "prefer_flash": True,
+            "response_mime_type": "application/json",
+        })
+        if not result.get("ok"):
+            ev.set(success=False, error="generate_returned_not_ok")
             return [None] * len(units)
-        # Pad/trim to match batch size
-        concerns = (concerns + [None] * len(units))[: len(units)]
-        return concerns
-    except Exception:
-        return [None] * len(units)
+        try:
+            concerns = json.loads(result["text"])
+            if not isinstance(concerns, list):
+                ev.set(success=False, error="non_list_response")
+                return [None] * len(units)
+            concerns = (concerns + [None] * len(units))[: len(units)]
+            non_null = sum(1 for c in concerns if c)
+            ev.set(success=True, non_null=non_null, null=len(units) - non_null)
+            return concerns
+        except Exception:
+            ev.set(success=False, error="json_parse_failed", fallback_used="all_null")
+            return [None] * len(units)
 
 
-def extract_all_concerns(units: list[dict]) -> list[dict]:
-    """Run Gemini Flash over all units in batches. Returns units with concern attached."""
-    enriched = []
+CHECKPOINT_PATH = Path(__file__).parent.parent / "data" / "enriched_units.json"
+CHECKPOINT_EVERY = 1000  # save extraction progress every N units
+
+
+def extract_all_concerns(units: list[dict], resume: bool = True, trace_id: str | None = None) -> list[dict]:
+    """Run Gemini Flash over all units. Checkpoints to disk every CHECKPOINT_EVERY units.
+    On resume=True, reads {enriched, next_idx} from CHECKPOINT_PATH and continues from next_idx."""
+    enriched: list[dict] = []
+    start_idx = 0
+
+    if resume and CHECKPOINT_PATH.exists():
+        try:
+            cached = json.loads(CHECKPOINT_PATH.read_text())
+            enriched = cached.get("enriched", [])
+            start_idx = cached.get("next_idx", 0)
+            print(f"  Resuming from checkpoint: {len(enriched)} concerns saved, next_idx={start_idx}/{len(units)}")
+        except Exception as e:
+            print(f"  Checkpoint load failed ({e}), starting fresh")
+            enriched = []
+            start_idx = 0
+
     total = len(units)
-    for i in range(0, total, BATCH_SIZE):
+    last_ckpt = start_idx
+    for i in range(start_idx, total, BATCH_SIZE):
         batch = units[i : i + BATCH_SIZE]
-        concerns = extract_concerns_batch(batch)
+        concerns = extract_concerns_batch(batch, trace_id=trace_id)
         for unit, concern in zip(batch, concerns):
             if concern and isinstance(concern, str) and len(concern.strip()) > 3:
                 enriched.append({**unit, "concern": concern.strip()})
         print(f"  Extracted {min(i + BATCH_SIZE, total)}/{total}", end="\r")
-        time.sleep(0.3)  # gentle rate limiting
+        time.sleep(0.3)
+
+        if (i + BATCH_SIZE) - last_ckpt >= CHECKPOINT_EVERY:
+            CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CHECKPOINT_PATH.write_text(json.dumps({
+                "enriched": enriched,
+                "next_idx": i + BATCH_SIZE,
+            }, ensure_ascii=False))
+            last_ckpt = i + BATCH_SIZE
+
+    # Final checkpoint
+    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CHECKPOINT_PATH.write_text(json.dumps({
+        "enriched": enriched,
+        "next_idx": total,
+    }, ensure_ascii=False))
     print()
     return enriched
 
@@ -246,14 +290,22 @@ Return only the theme name. No quotes. No prefix.
 """
 
 
-def label_theme(sub_pain_lines: list[str]) -> str:
+def label_theme(sub_pain_lines: list[str], trace_id: str | None = None) -> str:
     block = "\n".join(f"- {s}" for s in sub_pain_lines)
-    result = generate({
-        "system": THEME_LABEL_SYSTEM,
-        "prompt": THEME_LABEL_PROMPT.format(sub_pains=block),
-        "model": "gemini-3.1-pro-preview",
-    })
-    return result.get("text", "").strip().lower() if result.get("ok") else "unnamed theme"
+    with timed("layer1.label_theme", trace_id=trace_id, n_sub_pains=len(sub_pain_lines)) as ev:
+        result = _generate_with_retry({
+            "system": THEME_LABEL_SYSTEM,
+            "prompt": THEME_LABEL_PROMPT.format(sub_pains=block),
+            "model": "gemini-3.1-pro-preview",
+        })
+        if result.get("ok"):
+            ev.set(success=True)
+            return result.get("text", "").strip().lower()
+        ev.set(success=False, fallback_used="first_subpain_words")
+        if sub_pain_lines:
+            words = sub_pain_lines[0].split()[:4]
+            return " ".join(w.lower().strip(".,!?;") for w in words)
+        return "unnamed theme"
 
 
 # ── 3b. Product embeddings + brand fit (cosine similarity) ────────────────────
@@ -349,14 +401,36 @@ Return only the insight sentence. No brand names. No quotes. No prefix.
 """
 
 
-def label_cluster(quotes: list[str]) -> str:
+def _generate_with_retry(payload: dict, retries: int = 3, backoff: float = 5.0) -> dict:
+    """Call generate() with exponential backoff on Pro 504/timeouts."""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            result = generate(payload)
+            if result.get("ok"):
+                return result
+            last_err = result.get("error") or result.get("text") or "unknown"
+        except Exception as e:
+            last_err = str(e)
+        wait = backoff * (2 ** attempt)
+        print(f"  retry {attempt+1}/{retries} after {wait:.0f}s ({last_err[:80] if isinstance(last_err, str) else last_err})")
+        time.sleep(wait)
+    return {"ok": False, "error": last_err, "text": ""}
+
+
+def label_cluster(quotes: list[str], trace_id: str | None = None) -> str:
     quote_block = "\n".join(f'- "{q[:300]}"' for q in quotes[:5])
-    result = generate({
-        "system": LABEL_SYSTEM,
-        "prompt": LABEL_PROMPT.format(quotes=quote_block),
-        "model": "gemini-3.1-pro-preview",
-    })
-    return result.get("text", "").strip() if result.get("ok") else quotes[0][:120]
+    with timed("layer1.label_cluster", trace_id=trace_id, n_quotes=len(quotes)) as ev:
+        result = _generate_with_retry({
+            "system": LABEL_SYSTEM,
+            "prompt": LABEL_PROMPT.format(quotes=quote_block),
+            "model": "gemini-3.1-pro-preview",
+        })
+        if result.get("ok"):
+            ev.set(success=True)
+            return result.get("text", "").strip()
+        ev.set(success=False, fallback_used="first_quote_truncated", error=str(result.get("error"))[:200])
+        return quotes[0][:120]
 
 
 MIN_SUB_PAIN_SIZE = 2  # sub-clusters smaller than this don't deserve their own row inside a theme
@@ -368,6 +442,7 @@ def build_themed_insights(
     theme_centroids: dict[int, np.ndarray],
     products: list[dict],
     product_embeddings: np.ndarray,
+    trace_id: str | None = None,
 ) -> list[dict]:
     """Two-level output: themes → sub_pains → quotes."""
     total_units = sum(len(v) for v in clusters.values())
@@ -382,6 +457,8 @@ def build_themed_insights(
 
     rank = 0
     for tid, sub_cluster_ids in sorted_themes:
+        if len(themes_out) >= TOP_N:
+            break
         all_members = [m for cid in sub_cluster_ids for m in clusters[cid]]
         if len(all_members) < MIN_CLUSTER_SIZE:
             continue
@@ -402,7 +479,7 @@ def build_themed_insights(
             if len(members) < MIN_SUB_PAIN_SIZE:
                 continue
             top_quotes = sorted(members, key=lambda m: m["score"], reverse=True)[:6]
-            user_voice = label_cluster([q["text"] for q in top_quotes])
+            user_voice = label_cluster([q["text"] for q in top_quotes], trace_id=trace_id)
             time.sleep(0.15)
             sub_pains_out.append({
                 "sub_pain_id": f"sp-{cid:03d}",
@@ -417,7 +494,7 @@ def build_themed_insights(
 
         rank += 1
         # Theme name from the sub_pain user_voice lines we just generated
-        theme_name = label_theme([sp["user_voice"] for sp in sub_pains_out])
+        theme_name = label_theme([sp["user_voice"] for sp in sub_pains_out], trace_id=trace_id)
         time.sleep(0.15)
 
         themes_out.append({
@@ -430,6 +507,10 @@ def build_themed_insights(
             "sub_pains": sub_pains_out,
         })
 
+        # Incremental save — partial output survives a crash
+        OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        OUT_PATH.write_text(json.dumps(themes_out[:TOP_N], indent=2, ensure_ascii=False))
+
     return themes_out[:TOP_N]
 
 
@@ -438,16 +519,20 @@ def build_themed_insights(
 def main():
     from sentence_transformers import SentenceTransformer
 
-    print("Layer 1: Insight Mining\n")
+    trace_id = new_trace_id("layer1")
+    print(f"Layer 1: Insight Mining  [trace_id={trace_id}]\n")
+    log_event("layer1", "run_start", trace_id=trace_id, db_path=DB_PATH)
 
     units = load_text_units(DB_PATH)
     print(f"  {len(units)} text units loaded")
 
     units = filter_user_voice(units)
+    log_event("layer1", "units_loaded", trace_id=trace_id, total_units=len(units))
     print(f"  {len(units)} after dropping reference/textbook content\n")
 
     print("Stage 1: Extracting concerns (Gemini Flash) ...")
-    enriched = extract_all_concerns(units)
+    enriched = extract_all_concerns(units, trace_id=trace_id)
+    log_event("layer1", "extraction_done", trace_id=trace_id, enriched=len(enriched))
     print(f"  {len(enriched)} units with concerns\n")
 
     print("Stage 2: Clustering (sub-pains) ...")
@@ -464,7 +549,8 @@ def main():
     print(f"  {len(products)} products indexed\n")
 
     print("Stage 4: Labelling sub-pains + themes (Gemini Pro voice-anchored, Flash for theme names) ...")
-    themes = build_themed_insights(clusters, theme_groups, theme_centroids, products, product_embeddings)
+    themes = build_themed_insights(clusters, theme_groups, theme_centroids, products, product_embeddings, trace_id=trace_id)
+    log_event("layer1", "themes_built", trace_id=trace_id, theme_count=len(themes))
     print(f"  {len(themes)} themes survived brand-fit filter\n")
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
