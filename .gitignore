@@ -9,6 +9,18 @@ service-account*.json
 venv/
 tribe-venv/
 wan-venv/
+layer2-venv/
+
+# Node
+node_modules/
+
+# Colab TRIBE outputs (raw, large; processed copies live under data/tribe_predictions/)
+tribe_v2_*.json
+tribe_v2_*.npy
+
+# Vite build output
+dashboard/dist/
+dashboard/.vite/
 
 # Vendored / cloned repos
 vendor/
